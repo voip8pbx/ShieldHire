@@ -1,3 +1,5 @@
+import { Linking, Platform } from 'react-native';
+import { requireOptionalNativeModule } from 'expo-modules-core';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import { ENV } from '../config/env';
 import {
@@ -8,6 +10,165 @@ import {
     GoogleAuthProvider,
     getIdToken as firebaseGetIdToken,
 } from '@react-native-firebase/auth';
+
+const getExpoRedirectUri = (): string => {
+    try {
+        const Constants = require('expo-constants').default || require('expo-constants');
+        const linkingUri: string | undefined = Constants?.linkingUri;
+        if (linkingUri && linkingUri !== '://') {
+            const clean = linkingUri.replace(/\/+$/, '');
+            return clean.includes('/--') ? `${clean}/auth-callback` : `${clean}/--/auth-callback`;
+        }
+        const hostUri: string | undefined =
+            Constants?.expoConfig?.hostUri ||
+            Constants?.expoGoConfig?.debuggerHost;
+        if (hostUri) {
+            return `exp://${hostUri}/--/auth-callback`;
+        }
+    } catch (_) {}
+    return 'shieldhire://auth-callback';
+};
+
+const parseQueryParam = (url: string, key: string): string | null => {
+    const queryIdx = url.indexOf('?');
+    if (queryIdx === -1) return null;
+    const queryStr = url.slice(queryIdx + 1).split('#')[0];
+    for (const pair of queryStr.split('&')) {
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx === -1) continue;
+        const k = decodeURIComponent(pair.slice(0, eqIdx));
+        if (k === key) {
+            return decodeURIComponent(pair.slice(eqIdx + 1).replace(/\+/g, ' '));
+        }
+    }
+    return null;
+};
+
+const decodeJwtPayload = (token: string): Record<string, any> => {
+    const part = token.split('.')[1];
+    if (!part) throw new Error('Malformed OAuth token');
+    const base64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let bytes: number[] = [];
+    for (let i = 0; i < padded.length; i += 4) {
+        const b1 = chars.indexOf(padded[i]);
+        const b2 = chars.indexOf(padded[i + 1]);
+        const b3 = padded[i + 2] === '=' ? -1 : chars.indexOf(padded[i + 2]);
+        const b4 = padded[i + 3] === '=' ? -1 : chars.indexOf(padded[i + 3]);
+        bytes.push((b1 << 2) | (b2 >> 4));
+        if (b3 !== -1) bytes.push(((b2 & 15) << 4) | (b3 >> 2));
+        if (b4 !== -1) bytes.push(((b3 & 3) << 6) | b4);
+    }
+    const percentEncoded = bytes
+        .map(b => '%' + ('00' + b.toString(16)).slice(-2))
+        .join('');
+    return JSON.parse(decodeURIComponent(percentEncoded));
+};
+
+const openGoogleOAuthModalInExpoGo = async (): Promise<{
+    firebaseUser: { uid: string; email: string; displayName: string; photoURL: string };
+    firebaseToken: string;
+    oauthToken: string;
+}> => {
+    const redirectUri = getExpoRedirectUri();
+    const baseUrl = (ENV.PROD_BASE_URL || 'https://shield-hire-znyu.vercel.app').replace(/\/+$/, '');
+    const startUrl = `${baseUrl}/auth/google/start?redirect_uri=${encodeURIComponent(redirectUri)}`;
+    console.log(`[AuthService] Opening Google OAuth modal in Expo Go -> redirect_uri: ${redirectUri}`);
+
+    const ExpoWebBrowser = requireOptionalNativeModule<any>('ExpoWebBrowser');
+    let callbackUrl: string | null = null;
+    let linkingSub: { remove: () => void } | null = null;
+    let resolveLinkPromise: ((url: string) => void) | null = null;
+
+    const linkPromise = new Promise<string>(resolve => {
+        resolveLinkPromise = resolve;
+    });
+
+    try {
+        linkingSub = Linking.addEventListener('url', event => {
+            if (event?.url && event.url.includes('auth-callback') && resolveLinkPromise) {
+                resolveLinkPromise(event.url);
+            }
+        });
+
+        if (ExpoWebBrowser && typeof ExpoWebBrowser.openAuthSessionAsync === 'function') {
+            const browserPromise = ExpoWebBrowser.openAuthSessionAsync(startUrl, redirectUri, {
+                preferEphemeralSession: false,
+                showInRecents: true,
+                createTask: Platform.OS === 'android' ? false : undefined,
+            });
+
+            const outcome: any = await Promise.race([
+                browserPromise,
+                linkPromise.then(url => ({ type: 'success', url })),
+            ]);
+
+            if (outcome?.type === 'success' && outcome?.url) {
+                callbackUrl = outcome.url;
+            } else if (outcome?.type === 'dismiss' || outcome?.type === 'cancel') {
+                // On Android Custom Tabs, the deep-link event can arrive milliseconds after dismiss
+                const lateUrl = await Promise.race([
+                    linkPromise,
+                    new Promise<null>(res => setTimeout(() => res(null), 500)),
+                ]);
+                if (lateUrl) {
+                    callbackUrl = lateUrl;
+                }
+            }
+        } else {
+            await Linking.openURL(startUrl);
+            callbackUrl = await Promise.race([
+                linkPromise,
+                new Promise<null>((_, reject) =>
+                    setTimeout(() => reject(new Error('Google Sign-In timed out waiting for browser callback.')), 120000)
+                ),
+            ]);
+        }
+    } finally {
+        linkingSub?.remove();
+        if (Platform.OS === 'ios' && ExpoWebBrowser?.dismissAuthSession) {
+            try { ExpoWebBrowser.dismissAuthSession(); } catch (_) {}
+        }
+    }
+
+    if (!callbackUrl) {
+        const cancelError: any = new Error('Sign-in cancelled');
+        cancelError.code = '12501';
+        throw cancelError;
+    }
+
+    const oauthError = parseQueryParam(callbackUrl, 'error');
+    if (oauthError) {
+        if (oauthError === 'access_denied') {
+            const cancelError: any = new Error('Sign-in cancelled');
+            cancelError.code = '12501';
+            throw cancelError;
+        }
+        throw new Error(`Google OAuth error: ${oauthError}`);
+    }
+
+    const oauthToken = parseQueryParam(callbackUrl, 'oauth_token');
+    if (!oauthToken) {
+        throw new Error('Google Sign-In did not return an authentication token.');
+    }
+
+    const payload = decodeJwtPayload(oauthToken);
+    if (!payload?.email) {
+        throw new Error('Verified Google account did not include an email address.');
+    }
+
+    return {
+        firebaseUser: {
+            uid: payload.googleId || `google_${Date.now()}`,
+            email: payload.email,
+            displayName: payload.name || payload.email.split('@')[0],
+            photoURL: payload.picture || '',
+        },
+        firebaseToken: oauthToken,
+        oauthToken,
+    };
+};
 
 // Initialize Google Sign-In
 export const initGoogleSignIn = () => {
@@ -41,28 +202,8 @@ export const signInWithGoogle = async (
         }
 
         if (isExpoGo) {
-            console.log(`[AuthService] Running in Expo Go — activating demo Google authentication session for role: ${role}`);
-            if (role === 'bouncer') {
-                return {
-                    firebaseUser: {
-                        uid: 'google_expo_demo_bouncer_mayur',
-                        email: 'mapyur06@gmail.com',
-                        displayName: 'Mayur P (Bouncer)',
-                        photoURL: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100',
-                    },
-                    firebaseToken: 'expo_demo_bouncer_token',
-                };
-            }
-
-            return {
-                firebaseUser: {
-                    uid: 'google_expo_demo_user_rishi',
-                    email: 'rishi076@gmail.com',
-                    displayName: 'Rishi (Demo User)',
-                    photoURL: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100',
-                },
-                firebaseToken: 'expo_demo_firebase_token',
-            };
+            console.log(`[AuthService] Running in Expo Go — launching Google OAuth modal for role: ${role}`);
+            return await openGoogleOAuthModalInExpoGo();
         }
 
         // Guarantee GoogleSignin is configured before any calls

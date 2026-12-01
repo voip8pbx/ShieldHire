@@ -114,12 +114,15 @@ export default function LoginScreen({ navigation }: Props) {
         suppressAutoLogin();
 
         try {
-            const { firebaseUser } = await signInWithGoogle(true, mode);
+            const authResult: any = await signInWithGoogle(true, mode);
+            const { firebaseUser, oauthToken } = authResult;
 
             const response = await api.post('/auth/google', {
                 email: firebaseUser.email,
                 name: firebaseUser.displayName || firebaseUser.email?.split('@')[0],
                 googleId: firebaseUser.uid,
+                profilePhoto: firebaseUser.photoURL || undefined,
+                ...(oauthToken ? { oauthToken } : {}),
             }, { timeout: 15000 });
 
             const existingUser = response.data?.user;

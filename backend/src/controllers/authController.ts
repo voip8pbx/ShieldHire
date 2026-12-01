@@ -1,7 +1,32 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin } from '../config/supabase';
+
+const DEFAULT_JWT_SECRET = 'a2d8e642a02f402057c88071bdd4b7e6941678ce6b1f4fe3906c161d6549c559';
+const DEFAULT_GOOGLE_WEB_CLIENT_ID = '376211888391-02rulpap4r0taldp1ml91a69dpg9gscb.apps.googleusercontent.com';
+
+const getJwtSecret = () => process.env.JWT_SECRET || DEFAULT_JWT_SECRET;
+const getGoogleWebClientId = () => process.env.GOOGLE_WEB_CLIENT_ID || DEFAULT_GOOGLE_WEB_CLIENT_ID;
+
+const isAllowedAppRedirect = (uri: string): boolean => {
+    return (
+        uri.startsWith('exp://') ||
+        uri.startsWith('exps://') ||
+        uri.startsWith('shieldhire://') ||
+        uri.startsWith('http://localhost') ||
+        uri.startsWith('http://127.0.0.1')
+    );
+};
+
+const appendQueryParams = (baseUrl: string, params: Record<string, string>): string => {
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    const qs = Object.entries(params)
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join('&');
+    return qs ? `${baseUrl}${sep}${qs}` : baseUrl;
+};
 
 // Helper to format user response to match existing API structure
 const formatUserResponse = (user: any) => {
@@ -284,9 +309,131 @@ export const registerBouncer = async (req: Request, res: Response) => {
     }
 };
 
+export const googleAuthWebStart = async (req: Request, res: Response) => {
+    try {
+        const redirectUri = String(req.query.redirect_uri || '').trim();
+        if (!redirectUri || !isAllowedAppRedirect(redirectUri)) {
+            return res.status(400).send('Invalid or missing redirect_uri');
+        }
+
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+        const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'shield-hire-znyu.vercel.app').split(',')[0].trim();
+        const callbackUrl = `${proto}://${host}/auth/google/callback`;
+
+        const nonce = crypto.randomBytes(16).toString('hex');
+        const state = jwt.sign(
+            { type: 'google_oauth_state', redirectUri, nonce },
+            getJwtSecret(),
+            { expiresIn: '10m' }
+        );
+
+        const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+        authUrl.searchParams.set('client_id', getGoogleWebClientId());
+        authUrl.searchParams.set('redirect_uri', callbackUrl);
+        authUrl.searchParams.set('response_type', 'id_token');
+        authUrl.searchParams.set('response_mode', 'form_post');
+        authUrl.searchParams.set('scope', 'openid email profile');
+        authUrl.searchParams.set('prompt', 'select_account');
+        authUrl.searchParams.set('nonce', nonce);
+        authUrl.searchParams.set('state', state);
+
+        return res.redirect(authUrl.toString());
+    } catch (error: any) {
+        console.error('Google OAuth Web Start Error:', error);
+        return res.status(500).send('Failed to start Google Sign-In');
+    }
+};
+
+export const googleAuthWebCallback = async (req: Request, res: Response) => {
+    const rawState = String(req.body?.state || req.query?.state || '').trim();
+    const rawError = String(req.body?.error || req.query?.error || '').trim();
+    const idToken = String(req.body?.id_token || req.query?.id_token || '').trim();
+
+    if (!rawState) {
+        return res.status(400).send('Missing OAuth state');
+    }
+
+    let statePayload: any;
+    try {
+        statePayload = jwt.verify(rawState, getJwtSecret());
+    } catch (_) {
+        return res.status(400).send('Invalid or expired OAuth state. Please try again.');
+    }
+
+    const redirectUri = String(statePayload?.redirectUri || '');
+    if (statePayload?.type !== 'google_oauth_state' || !isAllowedAppRedirect(redirectUri)) {
+        return res.status(400).send('Invalid OAuth redirect target');
+    }
+
+    if (rawError) {
+        return res.redirect(appendQueryParams(redirectUri, { error: rawError }));
+    }
+
+    if (!idToken) {
+        return res.redirect(appendQueryParams(redirectUri, { error: 'missing_id_token' }));
+    }
+
+    try {
+        const verifyRes = await fetch(
+            `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+        );
+        if (!verifyRes.ok) {
+            return res.redirect(appendQueryParams(redirectUri, { error: 'invalid_google_token' }));
+        }
+
+        const tokenInfo: any = await verifyRes.json();
+        const expectedClientId = getGoogleWebClientId();
+        const isEmailVerified =
+            tokenInfo?.email_verified === true || tokenInfo?.email_verified === 'true';
+
+        if (
+            tokenInfo?.aud !== expectedClientId ||
+            tokenInfo?.nonce !== statePayload?.nonce ||
+            !tokenInfo?.email ||
+            !isEmailVerified
+        ) {
+            return res.redirect(appendQueryParams(redirectUri, { error: 'google_token_verification_failed' }));
+        }
+
+        const oauthProofToken = jwt.sign(
+            {
+                type: 'google_oauth_verified',
+                email: String(tokenInfo.email).trim().toLowerCase(),
+                name: tokenInfo.name || String(tokenInfo.email).split('@')[0],
+                googleId: tokenInfo.sub,
+                picture: tokenInfo.picture || '',
+            },
+            getJwtSecret(),
+            { expiresIn: '5m' }
+        );
+
+        return res.redirect(appendQueryParams(redirectUri, { oauth_token: oauthProofToken }));
+    } catch (error: any) {
+        console.error('Google OAuth Web Callback Error:', error);
+        return res.redirect(appendQueryParams(redirectUri, { error: 'callback_server_error' }));
+    }
+};
+
 export const googleAuth = async (req: Request, res: Response) => {
     try {
-        const { email, name, googleId } = req.body;
+        let { email, name, googleId, profilePhoto } = req.body;
+        const { oauthToken } = req.body;
+
+        if (oauthToken) {
+            try {
+                const decoded: any = jwt.verify(String(oauthToken), getJwtSecret());
+                if (decoded?.type !== 'google_oauth_verified' || !decoded?.email) {
+                    return res.status(401).json({ error: 'Invalid Google OAuth token' });
+                }
+                email = decoded.email;
+                name = decoded.name || name;
+                googleId = decoded.googleId || googleId;
+                profilePhoto = decoded.picture || profilePhoto;
+            } catch (_) {
+                return res.status(401).json({ error: 'Expired or invalid Google OAuth token' });
+            }
+        }
+
         if (!email) {
             return res.status(400).json({ error: 'Email is required' });
         }
@@ -296,7 +443,7 @@ export const googleAuth = async (req: Request, res: Response) => {
         let user: any = null;
 
         try {
-            const { data: existingUser, error: findError } = await supabaseAdmin
+            const { data: existingUser } = await supabaseAdmin
                 .from('users')
                 .select('*, bouncers(*), clients(*)')
                 .eq('email', cleanEmail)
@@ -304,6 +451,13 @@ export const googleAuth = async (req: Request, res: Response) => {
 
             if (existingUser) {
                 user = existingUser;
+                if (profilePhoto && !user.profilePhoto) {
+                    await supabaseAdmin
+                        .from('users')
+                        .update({ profilePhoto })
+                        .eq('id', user.id);
+                    user.profilePhoto = profilePhoto;
+                }
             } else {
                 // If join select had an issue or relation missing, try simple select
                 const { data: plainUser } = await supabaseAdmin
@@ -321,14 +475,15 @@ export const googleAuth = async (req: Request, res: Response) => {
                 const randomPassword = Math.random().toString(36).slice(-8);
                 const hashedPassword = await bcrypt.hash(randomPassword, 8);
 
-                const { data: newUser, error: createError } = await supabaseAdmin
+                const { data: newUser } = await supabaseAdmin
                     .from('users')
                     .insert({
                         email: cleanEmail,
                         password: hashedPassword,
                         name: name || cleanEmail.split('@')[0],
                         role: 'USER',
-                        googleId: googleId || null
+                        googleId: googleId || null,
+                        ...(profilePhoto ? { profilePhoto } : {}),
                     })
                     .select()
                     .single();
@@ -350,7 +505,7 @@ export const googleAuth = async (req: Request, res: Response) => {
                 name: name || cleanEmail.split('@')[0],
                 role: 'USER',
                 contactNo: null,
-                profilePhoto: null,
+                profilePhoto: profilePhoto || null,
                 bouncerProfile: null,
                 clientProfile: isDemoUser ? {
                     name: name || cleanEmail.split('@')[0],
@@ -359,10 +514,9 @@ export const googleAuth = async (req: Request, res: Response) => {
             };
         }
 
-        const jwtSecret = process.env.JWT_SECRET || 'a2d8e642a02f402057c88071bdd4b7e6941678ce6b1f4fe3906c161d6549c559';
         const token = jwt.sign(
             { id: user.id, email: user.email, role: user.role || 'USER' },
-            jwtSecret,
+            getJwtSecret(),
             { expiresIn: '7d' }
         );
 
