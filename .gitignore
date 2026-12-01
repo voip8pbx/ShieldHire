@@ -84,3 +84,7 @@ backend/test_fcm.ts
 backend/test_mayur.ts
 backend/update_secrets.ts
 admin-dashboard/dev-env.js
+
+# Release binaries
+*.aab
+*.apk
