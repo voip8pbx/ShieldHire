@@ -12,7 +12,7 @@ const allowedOrigins = process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(',')
     : ['http://localhost:3000', 'https://shield-hire-admindhasboard.vercel.app', 'https://shield-hire-znyu.vercel.app'];
 
-app.use(cors({
+const corsMiddleware = cors({
     origin: (origin, callback) => {
         // Allow mobile apps, curl, postman (no origin header)
         if (!origin) return callback(null, true);
@@ -29,7 +29,15 @@ app.use(cors({
         }
     },
     credentials: true
-}));
+});
+
+app.use((req, res, next) => {
+    // Google OAuth response_mode=form_post submits directly from https://accounts.google.com
+    if (req.path === '/auth/google/callback' || req.path === '/api/auth/google/callback') {
+        return next();
+    }
+    return corsMiddleware(req, res, next);
+});
 
 // Apply Rate Limiter to Authentication endpoints to block brute-force attempts
 const authLimiter = rateLimit({

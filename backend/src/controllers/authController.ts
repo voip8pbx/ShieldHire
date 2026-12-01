@@ -366,11 +366,11 @@ export const googleAuthWebCallback = async (req: Request, res: Response) => {
     }
 
     if (rawError) {
-        return res.redirect(appendQueryParams(redirectUri, { error: rawError }));
+        return res.redirect(303, appendQueryParams(redirectUri, { error: rawError }));
     }
 
     if (!idToken) {
-        return res.redirect(appendQueryParams(redirectUri, { error: 'missing_id_token' }));
+        return res.redirect(303, appendQueryParams(redirectUri, { error: 'missing_id_token' }));
     }
 
     try {
@@ -378,7 +378,7 @@ export const googleAuthWebCallback = async (req: Request, res: Response) => {
             `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
         );
         if (!verifyRes.ok) {
-            return res.redirect(appendQueryParams(redirectUri, { error: 'invalid_google_token' }));
+            return res.redirect(303, appendQueryParams(redirectUri, { error: 'invalid_google_token' }));
         }
 
         const tokenInfo: any = await verifyRes.json();
@@ -392,7 +392,7 @@ export const googleAuthWebCallback = async (req: Request, res: Response) => {
             !tokenInfo?.email ||
             !isEmailVerified
         ) {
-            return res.redirect(appendQueryParams(redirectUri, { error: 'google_token_verification_failed' }));
+            return res.redirect(303, appendQueryParams(redirectUri, { error: 'google_token_verification_failed' }));
         }
 
         const oauthProofToken = jwt.sign(
@@ -407,10 +407,10 @@ export const googleAuthWebCallback = async (req: Request, res: Response) => {
             { expiresIn: '5m' }
         );
 
-        return res.redirect(appendQueryParams(redirectUri, { oauth_token: oauthProofToken }));
+        return res.redirect(303, appendQueryParams(redirectUri, { oauth_token: oauthProofToken }));
     } catch (error: any) {
         console.error('Google OAuth Web Callback Error:', error);
-        return res.redirect(appendQueryParams(redirectUri, { error: 'callback_server_error' }));
+        return res.redirect(303, appendQueryParams(redirectUri, { error: 'callback_server_error' }));
     }
 };
 
