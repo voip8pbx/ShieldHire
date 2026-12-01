@@ -69,10 +69,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     const [pendingRoute, setPendingRoute] = useState<{ name: string; params?: any } | null>(null);
 
     // Ref to track whether auto-login from onAuthStateChanged should be suppressed.
-    // This prevents the race condition during bouncer Google sign-in where
-    // onAuthStateChanged fires and routes the user to ClientMain before
-    // LoginScreen can check the bouncer profile and navigate to registration.
+    // This prevents the race condition during Google sign-in where
+    // onAuthStateChanged fires and routes the user before
+    // LoginScreen completes /auth/google or bouncer registration.
     const suppressAutoLoginRef = useRef(false);
+    // Epoch counter incremented on every explicit auth action (login/logout/registration)
+    // so an in-flight startup /auth/me failure cannot wipe a newer login session.
+    const authEpochRef = useRef(0);
 
     useEffect(() => {
         initGoogleSignIn();
@@ -123,12 +126,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
 
     const fetchAndSetUser = async (accessToken: string) => {
+        const requestEpoch = authEpochRef.current;
         try {
             setAuthToken(accessToken);
             const response = await Promise.race([
-                api.get('/auth/me'),
-                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000))
+                api.get('/auth/me', { timeout: 15000 }),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000))
             ]);
+            if (authEpochRef.current !== requestEpoch) {
+                console.log('[AuthContext] Ignoring stale /auth/me response after newer auth transition.');
+                return;
+            }
             const fetchedUser: User = response.data.user;
             setToken(accessToken);
             setUser(fetchedUser);
@@ -145,6 +153,10 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
                 );
             }
         } catch (error: any) {
+            if (authEpochRef.current !== requestEpoch) {
+                console.log('[AuthContext] Ignoring stale /auth/me error after newer auth transition.');
+                return;
+            }
             const httpStatus = error?.response?.status;
             if (httpStatus === 401 || httpStatus === 403) {
                 // Token is genuinely invalid — clear the session entirely
@@ -178,11 +190,12 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     const login = async (newToken: string, newUser: User) => {
         // Clear all bouncer registration state and suppress flags
+        authEpochRef.current += 1;
         suppressAutoLoginRef.current = false;
         setPendingBouncerRegistration(null);
+        setAuthToken(newToken);
         setToken(newToken);
         setUser(newUser);
-        setAuthToken(newToken);
         await AsyncStorage.multiSet([
             [TOKEN_KEY, newToken],
             [USER_KEY, JSON.stringify(newUser)],
@@ -190,6 +203,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     };
 
     const logout = async () => {
+        authEpochRef.current += 1;
         suppressAutoLoginRef.current = false;
         setPendingBouncerRegistration(null);
         // Stop FCM listeners before clearing credentials
@@ -225,6 +239,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         newUser: User,
         regData: { name: string; email: string; photo: string }
     ) => {
+        authEpochRef.current += 1;
         // Set the token and user so API calls work, but also set the pending flag
         // so App.tsx knows to show BouncerRegistration instead of ClientMain
         setToken(newToken);

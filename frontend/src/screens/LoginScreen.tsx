@@ -37,6 +37,7 @@ export default function LoginScreen({ navigation }: Props) {
     const fadeAnim = useRef(new Animated.Value(0)).current;
     const slideAnim = useRef(new Animated.Value(20)).current;
     const formFadeAnim = useRef(new Animated.Value(1)).current;
+    const googleAuthInFlightRef = useRef(false);
 
     useEffect(() => {
         Animated.parallel([
@@ -106,23 +107,28 @@ export default function LoginScreen({ navigation }: Props) {
         }
     };
 
-    const handleBouncerRegistration = async () => {
+    const handleGoogleAuthFlow = async (mode: 'client' | 'bouncer') => {
+        if (googleAuthInFlightRef.current) return;
+        googleAuthInFlightRef.current = true;
         setLoading(true);
         suppressAutoLogin();
 
         try {
-            const { firebaseUser, firebaseToken } = await signInWithGoogle(true, 'bouncer');
-            setAuthToken(firebaseToken);
+            const { firebaseUser } = await signInWithGoogle(true, mode);
 
             const response = await api.post('/auth/google', {
                 email: firebaseUser.email,
                 name: firebaseUser.displayName || firebaseUser.email?.split('@')[0],
                 googleId: firebaseUser.uid,
-            });
-            const existingUser = response.data.user;
-            const customToken = response.data.token;
+            }, { timeout: 15000 });
 
-            if (!existingUser.bouncerProfile && existingUser.role === 'USER') {
+            const existingUser = response.data?.user;
+            const customToken = response.data?.token;
+            if (!customToken || !existingUser) {
+                throw new Error('Invalid authentication response from server.');
+            }
+
+            if (mode === 'bouncer' && !existingUser.bouncerProfile && existingUser.role === 'USER') {
                 startBouncerRegistration(customToken, existingUser, {
                     name: firebaseUser.displayName || existingUser.name || '',
                     email: firebaseUser.email || '',
@@ -131,7 +137,7 @@ export default function LoginScreen({ navigation }: Props) {
                 return;
             }
 
-            login(customToken, existingUser);
+            await login(customToken, existingUser);
         } catch (error: any) {
             resumeAutoLogin();
             const isCancelled =
@@ -141,10 +147,11 @@ export default function LoginScreen({ navigation }: Props) {
                 error?.message?.includes('Sign-in cancelled');
 
             if (isCancelled) {
-                return; 
+                return;
             }
 
-            console.error('Bouncer Google Auth Error:', error);
+            const roleLabel = mode === 'bouncer' ? 'Bouncer' : 'Client';
+            console.error(`${roleLabel} Google Auth Error:`, error?.message || error);
             const isDevError = error?.code === '10' || error?.message?.includes('DEVELOPER_ERROR');
             const alertMsg = isDevError
                 ? 'Google Play Services configuration error (DEVELOPER_ERROR: 10). Please ensure your Release SHA-1 fingerprint is added in Firebase Console.'
@@ -155,48 +162,14 @@ export default function LoginScreen({ navigation }: Props) {
                 Alert.alert('Google Sign-In Failed', alertMsg);
             }, 250);
         } finally {
+            googleAuthInFlightRef.current = false;
             setLoading(false);
         }
     };
 
-    const handleClientGoogleLogin = async () => {
-        setLoading(true);
-        try {
-            const { firebaseUser, firebaseToken } = await signInWithGoogle(true, 'client');
-            setAuthToken(firebaseToken);
+    const handleBouncerRegistration = () => handleGoogleAuthFlow('bouncer');
 
-            const response = await api.post('/auth/google', {
-                email: firebaseUser.email,
-                name: firebaseUser.displayName || firebaseUser.email?.split('@')[0],
-                googleId: firebaseUser.uid,
-            });
-
-            login(response.data.token, response.data.user);
-        } catch (error: any) {
-            const isCancelled =
-                error?.code === '12501' ||
-                error?.code === statusCodes?.SIGN_IN_CANCELLED ||
-                error?.message?.includes('cancelled') ||
-                error?.message?.includes('Sign-in cancelled');
-
-            if (isCancelled) {
-                return; 
-            }
-
-            console.error('Client Google Auth Error:', error);
-            const isDevError = error?.code === '10' || error?.message?.includes('DEVELOPER_ERROR');
-            const alertMsg = isDevError
-                ? 'Google Play Services configuration error (DEVELOPER_ERROR: 10). Please ensure your Release SHA-1 fingerprint is added in Firebase Console.'
-                : (error?.response?.data?.error || error?.message || 'Please try again');
-
-            // Delay alert to ensure native Google Sign-In activity is fully detached
-            setTimeout(() => {
-                Alert.alert('Google Sign-In Failed', alertMsg);
-            }, 250);
-        } finally {
-            setLoading(false);
-        }
-    };
+    const handleClientGoogleLogin = () => handleGoogleAuthFlow('client');
 
     // ==========================================
     // UI RENDER
@@ -221,7 +194,7 @@ export default function LoginScreen({ navigation }: Props) {
                                 <Animated.View style={{ opacity: formFadeAnim }}>
                                     {loginMode === 'client' ? (
                                         <>
-                                            <GoogleLoginButton onPress={handleClientGoogleLogin} />
+                                            <GoogleLoginButton onPress={handleClientGoogleLogin} loading={loading} disabled={loading} />
                                             
                                             <View style={styles.dividerContainer}>
                                                 <View style={styles.dividerLine} />
@@ -266,7 +239,7 @@ export default function LoginScreen({ navigation }: Props) {
                                         </>
                                     ) : (
                                         <>
-                                            <GoogleLoginButton onPress={handleBouncerRegistration} />
+                                            <GoogleLoginButton onPress={handleBouncerRegistration} loading={loading} disabled={loading} />
                                             
                                             <BenefitsCard />
                                             

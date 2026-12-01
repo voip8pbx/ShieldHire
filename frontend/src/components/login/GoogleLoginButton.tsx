@@ -1,15 +1,19 @@
 import React from 'react';
-import { TouchableOpacity, Text, StyleSheet, Animated } from 'react-native';
+import { TouchableOpacity, Text, StyleSheet, Animated, ActivityIndicator } from 'react-native';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 
 type GoogleLoginButtonProps = {
     onPress: () => void;
+    loading?: boolean;
+    disabled?: boolean;
 };
 
-export default function GoogleLoginButton({ onPress }: GoogleLoginButtonProps) {
+export default function GoogleLoginButton({ onPress, loading = false, disabled = false }: GoogleLoginButtonProps) {
     const scaleAnim = React.useRef(new Animated.Value(1)).current;
+    const isDisabled = loading || disabled;
 
     const handlePressIn = () => {
+        if (isDisabled) return;
         Animated.spring(scaleAnim, {
             toValue: 0.95,
             useNativeDriver: true,
@@ -27,14 +31,21 @@ export default function GoogleLoginButton({ onPress }: GoogleLoginButtonProps) {
     return (
         <Animated.View style={{ transform: [{ scale: scaleAnim }] }}>
             <TouchableOpacity 
-                style={styles.button} 
+                style={[styles.button, isDisabled && styles.buttonDisabled]} 
                 onPress={onPress}
                 onPressIn={handlePressIn}
                 onPressOut={handlePressOut}
                 activeOpacity={0.9}
+                disabled={isDisabled}
             >
-                <MaterialCommunityIcons name="google" size={24} color="#000" />
-                <Text style={styles.text}>Continue with Google</Text>
+                {loading ? (
+                    <ActivityIndicator size="small" color="#000" />
+                ) : (
+                    <MaterialCommunityIcons name="google" size={24} color="#000" />
+                )}
+                <Text style={styles.text}>
+                    {loading ? 'Signing in...' : 'Continue with Google'}
+                </Text>
             </TouchableOpacity>
         </Animated.View>
     );
@@ -54,6 +65,9 @@ const styles = StyleSheet.create({
         shadowRadius: 12,
         elevation: 4,
         marginBottom: 15,
+    },
+    buttonDisabled: {
+        opacity: 0.7,
     },
     text: {
         color: '#000000',

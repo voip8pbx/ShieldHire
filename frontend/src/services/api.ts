@@ -15,11 +15,17 @@ export const setAuthToken = (token: string | null) => {
     authToken = token;
 };
 
-const getHeaders = async (customHeaders: any = {}) => {
+const PUBLIC_AUTH_PATHS = ['/auth/google', '/auth/login', '/auth/signup'];
+
+const getHeaders = async (customHeaders: any = {}, includeAuth = true) => {
     const headers: any = {
         'Content-Type': 'application/json',
         ...customHeaders,
     };
+
+    if (!includeAuth) {
+        return headers;
+    }
 
     if (!authToken) {
         try {
@@ -54,7 +60,7 @@ const refreshTokenIfNeeded = async () => {
     return null;
 };
 
-const handleResponse = async (response: Response) => {
+const handleResponse = async (response: Response, url: string) => {
     const text = await response.text();
     let data;
     try {
@@ -64,7 +70,8 @@ const handleResponse = async (response: Response) => {
     }
 
     if (!response.ok) {
-        const error: any = new Error(data?.error || response.statusText || 'Network Error');
+        console.warn(`[API] HTTP ${response.status} from ${url}:`, typeof data === 'object' ? (data?.error || JSON.stringify(data)) : data);
+        const error: any = new Error(data?.error || response.statusText || `HTTP ${response.status}`);
         error.response = {
             data: typeof data === 'object' ? data : { error: data },
             status: response.status,
@@ -74,99 +81,80 @@ const handleResponse = async (response: Response) => {
     return { data };
 };
 
-// Timeout helper (Increased to 60s for mobile networks)
-const fetchWithTimeout = (url: string, options: any, timeout = 60000) => {
+// Timeout helper with AbortController so stalled sockets terminate cleanly instead of hanging
+const fetchWithTimeout = async (url: string, options: any, timeout = 25000): Promise<Response> => {
+    const startedAt = Date.now();
     console.log(`[API] Requesting: ${url}`);
-    return Promise.race([
-        fetch(url, options),
-        new Promise<Response>((_, reject) =>
-            setTimeout(() => reject(new Error('Request timeout')), timeout)
-        ),
-    ]);
+
+    const hasAbortController = typeof AbortController !== 'undefined';
+    const controller = hasAbortController ? new AbortController() : null;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+        timerId = setTimeout(() => {
+            if (controller) {
+                try {
+                    controller.abort();
+                } catch (_) {}
+            }
+            console.warn(`[API] Request timed out after ${timeout}ms: ${url}`);
+            reject(new Error(`Request timed out after ${Math.round(timeout / 1000)}s. Please check your internet connection and try again.`));
+        }, timeout);
+    });
+
+    try {
+        const fetchOptions = controller ? { ...options, signal: controller.signal } : options;
+        const response = await Promise.race([fetch(url, fetchOptions), timeoutPromise]);
+        console.log(`[API] Response ${response.status} in ${Date.now() - startedAt}ms: ${url}`);
+        return response;
+    } catch (err: any) {
+        console.warn(`[API] Request error after ${Date.now() - startedAt}ms for ${url}:`, err?.message || err);
+        throw err;
+    } finally {
+        if (timerId !== undefined) clearTimeout(timerId);
+    }
+};
+
+const requestWithRetry = async <T = any>(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH',
+    url: string,
+    body?: any,
+    config: any = {}
+): Promise<{ data: T }> => {
+    const query = method === 'GET' && config.params
+        ? '?' + new URLSearchParams(config.params).toString()
+        : '';
+    const fullUrl = `${BASE_URL}${url}${query}`;
+    const isPublicAuth = config.skipAuth || PUBLIC_AUTH_PATHS.includes(url);
+    const timeout = typeof config.timeout === 'number' ? config.timeout : 25000;
+
+    const buildOptions = async () => ({
+        method,
+        headers: await getHeaders(config.headers, !isPublicAuth),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+    let response = await fetchWithTimeout(fullUrl, await buildOptions(), timeout);
+
+    if (response.status === 401 && !isPublicAuth && authToken && authToken !== 'guest_token') {
+        const freshToken = await refreshTokenIfNeeded();
+        if (freshToken) {
+            response = await fetchWithTimeout(fullUrl, await buildOptions(), timeout);
+        }
+    }
+
+    return handleResponse(response, fullUrl) as Promise<{ data: T }>;
 };
 
 const api = {
-    get: async <T = any>(url: string, config: any = {}) => {
-        const query = config.params
-            ? '?' + new URLSearchParams(config.params).toString()
-            : '';
-        let response = await fetchWithTimeout(`${BASE_URL}${url}${query}`, {
-            method: 'GET',
-            headers: await getHeaders(config.headers),
-        });
-
-        if (response.status === 401 && authToken && authToken !== 'guest_token') {
-            const freshToken = await refreshTokenIfNeeded();
-            if (freshToken) {
-                response = await fetchWithTimeout(`${BASE_URL}${url}${query}`, {
-                    method: 'GET',
-                    headers: await getHeaders(config.headers),
-                });
-            }
-        }
-
-        return handleResponse(response) as Promise<{ data: T }>;
-    },
-    post: async <T = any>(url: string, body: any, config: any = {}) => {
-        let response = await fetchWithTimeout(`${BASE_URL}${url}`, {
-            method: 'POST',
-            headers: await getHeaders(config.headers),
-            body: JSON.stringify(body),
-        });
-
-        if (response.status === 401 && authToken && authToken !== 'guest_token') {
-            const freshToken = await refreshTokenIfNeeded();
-            if (freshToken) {
-                response = await fetchWithTimeout(`${BASE_URL}${url}`, {
-                    method: 'POST',
-                    headers: await getHeaders(config.headers),
-                    body: JSON.stringify(body),
-                });
-            }
-        }
-
-        return handleResponse(response) as Promise<{ data: T }>;
-    },
-    put: async <T = any>(url: string, body: any, config: any = {}) => {
-        let response = await fetchWithTimeout(`${BASE_URL}${url}`, {
-            method: 'PUT',
-            headers: await getHeaders(config.headers),
-            body: JSON.stringify(body),
-        });
-
-        if (response.status === 401 && authToken && authToken !== 'guest_token') {
-            const freshToken = await refreshTokenIfNeeded();
-            if (freshToken) {
-                response = await fetchWithTimeout(`${BASE_URL}${url}`, {
-                    method: 'PUT',
-                    headers: await getHeaders(config.headers),
-                    body: JSON.stringify(body),
-                });
-            }
-        }
-
-        return handleResponse(response) as Promise<{ data: T }>;
-    },
-    patch: async <T = any>(url: string, body: any, config: any = {}) => {
-        let response = await fetchWithTimeout(`${BASE_URL}${url}`, {
-            method: 'PATCH',
-            headers: await getHeaders(config.headers),
-            body: JSON.stringify(body),
-        });
-
-        if (response.status === 401 && authToken && authToken !== 'guest_token') {
-            const freshToken = await refreshTokenIfNeeded();
-            if (freshToken) {
-                response = await fetchWithTimeout(`${BASE_URL}${url}`, {
-                    method: 'PATCH',
-                    headers: await getHeaders(config.headers),
-                    body: JSON.stringify(body),
-                });
-            }
-        }
-
-        return handleResponse(response) as Promise<{ data: T }>;
-    },
+    get: <T = any>(url: string, config: any = {}) =>
+        requestWithRetry<T>('GET', url, undefined, config),
+    post: <T = any>(url: string, body: any, config: any = {}) =>
+        requestWithRetry<T>('POST', url, body, config),
+    put: <T = any>(url: string, body: any, config: any = {}) =>
+        requestWithRetry<T>('PUT', url, body, config),
+    patch: <T = any>(url: string, body: any, config: any = {}) =>
+        requestWithRetry<T>('PATCH', url, body, config),
 };
 
 export default api;
