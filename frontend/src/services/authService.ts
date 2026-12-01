@@ -77,6 +77,7 @@ const openGoogleOAuthModalInExpoGo = async (): Promise<{
     console.log(`[AuthService] Opening Google OAuth modal in Expo Go -> redirect_uri: ${redirectUri}`);
 
     const ExpoWebBrowser = requireOptionalNativeModule<any>('ExpoWebBrowser');
+    console.log(`[AuthService] ExpoWebBrowser native module available: ${Boolean(ExpoWebBrowser?.openAuthSessionAsync)}`);
     let callbackUrl: string | null = null;
     let linkingSub: { remove: () => void } | null = null;
     let resolveLinkPromise: ((url: string) => void) | null = null;
@@ -103,6 +104,7 @@ const openGoogleOAuthModalInExpoGo = async (): Promise<{
                 browserPromise,
                 linkPromise.then(url => ({ type: 'success', url })),
             ]);
+            console.log(`[AuthService] OAuth browser modal outcome: ${outcome?.type || 'unknown'}`);
 
             if (outcome?.type === 'success' && outcome?.url) {
                 callbackUrl = outcome.url;
