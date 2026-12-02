@@ -26,7 +26,7 @@
     },
     "android": {
       "package": "com.shieldhire",
-      "versionCode": 51,
+      "versionCode": 52,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0F0F0F"
