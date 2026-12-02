@@ -1,5 +1,4 @@
 import { Linking, Platform } from 'react-native';
-import { requireOptionalNativeModule } from 'expo-modules-core';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import { ENV } from '../config/env';
 import {
@@ -76,7 +75,13 @@ const openGoogleOAuthModalInExpoGo = async (): Promise<{
     const startUrl = `${baseUrl}/auth/google/start?redirect_uri=${encodeURIComponent(redirectUri)}`;
     console.log(`[AuthService] Opening Google OAuth modal in Expo Go -> redirect_uri: ${redirectUri}`);
 
-    const ExpoWebBrowser = requireOptionalNativeModule<any>('ExpoWebBrowser');
+    let ExpoWebBrowser: any = (globalThis as any)?.expo?.modules?.ExpoWebBrowser ?? null;
+    if (!ExpoWebBrowser) {
+        try {
+            const expoCore = require('expo-modules-core');
+            ExpoWebBrowser = expoCore?.requireOptionalNativeModule?.('ExpoWebBrowser') ?? null;
+        } catch (_) {}
+    }
     console.log(`[AuthService] ExpoWebBrowser native module available: ${Boolean(ExpoWebBrowser?.openAuthSessionAsync)}`);
     let callbackUrl: string | null = null;
     let linkingSub: { remove: () => void } | null = null;
